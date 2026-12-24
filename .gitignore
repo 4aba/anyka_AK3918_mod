@@ -1,0 +1,24 @@
+# local secrets and private data - never commit
+secrets/
+wifi.txt
+cam_root_pw.txt
+wpa*.conf
+*.token
+*.pem
+
+# local backups, extracted firmware, research and logs
+backups/
+extracted/
+firmware/
+kernels/
+research/
+logs/
+Anyka-Camera-Firmware-main/
+*.bin
+*.part
+*.tar.gz
+
+# staging / build leftovers
+publish_tmp/
+__pycache__/
+*.pyc

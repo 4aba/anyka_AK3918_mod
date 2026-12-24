@@ -1,0 +1,112 @@
+#!/bin/sh
+# Local camera startup: join Wi-Fi STA (Quantum) + RTSP from SD bundle.
+# No Closeli/ArcSoft cloud. Installed as /etc/init.d/S99cam in JFFS2 (mtd7).
+# Wi-Fi credentials are in /etc/wpa_quantum.conf (mode 600, never logged here).
+LOG=/tmp/cam_local.log
+exec >$LOG 2>&1
+echo "[*] S99cam start (STA)"
+# Keep the UART console usable (suppress stock kernel/sensor/Wi-Fi log spam).
+echo 0 > /proc/sys/kernel/printk 2>/dev/null
+
+BASE=/mnt/sdcard/Factory
+
+# Wait for SD automount (up to 15 s); fall back to a manual mount if needed.
+i=0
+while [ ! -x "$BASE/custom/rtsp" ] && [ $i -lt 15 ]; do
+    if [ ! -e "$BASE/custom/rtsp" ] && [ -e /dev/mmcblk0p1 ]; then
+        grep -q ' /mnt/sdcard ' /proc/mounts || mount /dev/mmcblk0p1 /mnt/sdcard
+    fi
+    sleep 1
+    i=$((i+1))
+done
+
+if [ ! -x "$BASE/custom/rtsp" ]; then
+    echo "[!] SD bundle not found at $BASE/custom/rtsp"
+    exit 1
+fi
+
+# Ensure stock cloud app is not running.
+killall watchdog.sh 2>/dev/null
+killall LeCam 2>/dev/null
+sleep 1
+killall -9 LeCam 2>/dev/null
+
+# Wi-Fi STA: managed mode, connect to Quantum via /etc/wpa_quantum.conf.
+ifconfig wlan0 down 2>/dev/null
+iwconfig wlan0 mode managed 2>/dev/null
+ifconfig wlan0 up
+mkdir -p /var/run/wpa_supplicant
+killall wpa_supplicant 2>/dev/null
+wpa_supplicant -i wlan0 -Dwext -C/var/run/wpa_supplicant \
+    -c/etc/wpa_quantum.conf -B -f /tmp/wpa_sta.log
+
+# Wait up to 25 s for WPA association.
+i=0
+while [ $i -lt 25 ]; do
+    if wpa_cli -i wlan0 status 2>/dev/null | grep -q 'wpa_state=COMPLETED'; then
+        echo "[+] WPA associated after ${i}s"
+        break
+    fi
+    sleep 1
+    i=$((i+1))
+done
+
+# DHCP lease on Quantum LAN.
+ifconfig wlan0 0.0.0.0 up
+killall udhcpc 2>/dev/null
+udhcpc -i wlan0 -b -p /var/run/udhcpc.wlan0.pid -t 10 -T 2 &
+
+# Wait up to 15 s for a non-link-local IPv4 address.
+i=0
+while [ $i -lt 15 ]; do
+    if ifconfig wlan0 2>/dev/null | grep 'inet addr' | grep -vq '169\.254\.'; then
+        echo "[+] wlan0 IP obtained after ${i}s"
+        break
+    fi
+    sleep 1
+    i=$((i+1))
+done
+ifconfig wlan0 | grep 'inet addr'
+IP=$(ifconfig wlan0 | sed -n 's/.*inet addr:\([0-9.]*\).*/\1/p')
+[ -n "$IP" ] || IP=unknown
+
+# ISP config for patched rtsp (expects /tmp/isp/).
+mkdir -p /tmp/isp
+if [ -f /lib/modules/sensor/isp_sc1346.conf ]; then
+    cp /lib/modules/sensor/isp_sc1346.conf /tmp/isp/isp_sc1346.conf
+    chmod 644 /tmp/isp/isp_sc1346.conf
+fi
+
+# Full repo library set from SD is shared by rtsp and onvifd.
+export LD_LIBRARY_PATH="$BASE/custom/lib:/lib:/usr/lib"
+
+# Stop stale instances (e.g. manual tests or init restart).
+killall onvifd 2>/dev/null
+killall rtsp 2>/dev/null
+sleep 1
+killall -9 onvifd 2>/dev/null
+killall -9 rtsp 2>/dev/null
+
+# ONVIF Device/Media/Events (PullPoint) server; receives MD state over UDP 8555.
+if [ -x "$BASE/custom/onvifd" ]; then
+    "$BASE/custom/onvifd" > /tmp/onvifd.log 2>&1 &
+    ONVIF_PID=$!
+    sleep 1
+    if kill -0 "$ONVIF_PID" 2>/dev/null; then
+        echo "[+] onvifd running PID=$ONVIF_PID; http://$IP/onvif/device_service"
+    else
+        echo "[-] onvifd exited early; see /tmp/onvifd.log"
+    fi
+else
+    echo "[-] $BASE/custom/onvifd missing; motion events unavailable"
+fi
+
+# RTSP server + camera-side MD thread (sends MOTION state to onvifd via UDP).
+"$BASE/custom/rtsp" > /tmp/local_rtsp.log 2>&1 &
+PID=$!
+sleep 3
+if kill -0 "$PID" 2>/dev/null; then
+    echo "[+] rtsp running PID=$PID; STA $IP; rtsp://$IP:554/vs0"
+else
+    echo "[-] rtsp exited early; see /tmp/local_rtsp.log"
+fi

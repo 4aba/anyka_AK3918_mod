@@ -1,0 +1,90 @@
+# Розгортання детекції руху на камері та ONVIF-сервера (2026-12-24)
+
+Стан: камера ввімкнена, у локальній мережі `192.168.5.144` (Wi‑Fi STA
+`Quantum`), RTSP і ONVIF працюють після перезавантаження. Synology не
+перевірялася й не змінювалася (недоступна з цієї мережі).
+
+## Що працює
+
+- `rtsp` — `/mnt/sdcard/Factory/custom/rtsp` (новий бінарник із
+  вбудованим потоком детекції руху на стоковій `libmpi_md.so`), порт `554`,
+  потоки `/vs0` (1280×720@15 H.264 + PCMA) і `/vs1` (640×480@15 H.264 + PCMA).
+- `onvifd` — `/mnt/sdcard/Factory/custom/onvifd`, HTTP/SOAP на порту `80`:
+  Device/Media/Events, PullPoint-підписки, `/status`, `/test/motion`.
+- Детекція руху: `libmpi_md.so` (`prep/.../extracted/app/lecam`), шле стани
+  `MOTION <0|1> <event_id>` на `127.0.0.1:8555`; `onvifd` формує події
+  `tns1:RuleEngine/CellMotionDetector/Motion` (`IsMotion=true/false`).
+- Автозапуск: `/etc/init.d/S99cam` (JFFS2 mtd7) піднімає STA Wi‑Fi, чекає
+  DHCP, копіює ISP-конфіг у `/tmp/isp/`, запускає `onvifd`, потім `rtsp`.
+  `rcS` викликає `S99cam` замість стокових Closeli/LeCam; `rcS.stock` збережено.
+- Після перезавантаження перевірено: `printk=0`, порти `80` і `554` відкриті,
+  `onvifd` отримав baseline від `rtsp`, `[MD] enabled` у `/tmp/local_rtsp.log`.
+
+## Хеші (MD5) розгорнутих файлів
+
+| Файл | MD5 |
+|---|---|
+| `/etc/init.d/S99cam` (JFFS2) | `a30d26eb50c0d61c5c97443868ae609a` |
+| `/mnt/sdcard/Factory/custom/rtsp` (`rtsp_md`) | `a88863af219df82a68b203917e9cd0be` |
+| `/mnt/sdcard/Factory/custom/onvifd` | `36187f26bcc3ccff46d8f6f42c4f6121` |
+| `/mnt/sdcard/Factory/custom/lib/libmpi_md.so` | `68c6c794e1ee545c78c06349d5abff55` |
+| `/etc/init.d/rcS` (без змін цього разу) | `e91978b447fea0c4a6947da2f6b581b9` |
+| `/etc/init.d/rcS.stock` | `318e2b3e16f286ebbea9d243e684ce75` |
+
+Резервні копії:
+- `prep/backup_20261224/rtsp.stock_bundle` — стоковий `custom/rtsp` бандла
+  (MD5 `f0318182a61223a7c91e002ff042a28a`), також на камері
+  `/mnt/sdcard/Factory/custom/rtsp.orig_bundle`.
+- `prep/backup_20261224/S99cam.sta_v1.bak` — попередній `/etc/init.d/S99cam`
+  (MD5 `db2b862ae9bc003e57f20f0ac1ee3b5e`), також на SD
+  `/mnt/sdcard/Factory/S99cam.sta_v1.bak`.
+
+## Перевірки
+
+- `python tools/onvif_test.py 192.168.5.144 80 --skip-slow` після перезавантаження:
+  `ALL TESTS PASSED in 4.7s` (Device/Media/Events/PullPoint/SOAP fault).
+- `tools/rtsp_probe.py 192.168.5.144 /vs1 5` після перезавантаження: 200 OK,
+  H.264 + PCMA пакети йдуть.
+- Реальні спрацювання детекції руху зафіксовано в `/tmp/local_rtsp.log`
+  (`[MD] motion ON/OFF event=...`) і в `/tmp/onvifd.log`
+  (`motion=1/0 from rtsp id=... (queued)`), наприклад event_id 1..10.
+- Живий тест ONVIF PullPoint (`python tools/onvif_pull_watch.py 192.168.5.144 80 45 5`)
+  під час руху перед камерою 2026-12-24 12:18: отримано `IsMotion=false` (id 6),
+  `IsMotion=true` (id 7), `IsMotion=false` (id 8). У `/tmp/local_rtsp.log` —
+  `motion ON event=7` (t=362114ms) і `motion OFF event=8` (t=369149ms), у
+  `/tmp/onvifd.log` — `motion=1/0 from rtsp id=7/8 (queued)`. Ланцюжок
+  камера → `libmpi_md` → UDP → `onvifd` → PullPoint підтверджено наживо.
+- Пам'ять після старту: ~12–13 МБ використано з 36.8 МБ.
+
+## Важливо про UART-завантаження
+
+Великі передачі через консоль COM3 (heredoc >~20 КБ) вішають камеру
+(переповнення буфера tty/запису; після цього не відповідає ні мережа, ні
+UART, потрібне фізичне перезавантаження живлення). Не використовувати
+`tools/cam_upload.py` для бінарників > ~16 КБ.
+
+Робочий спосіб: через UART підняти `telnetd` і завантажувати по LAN:
+
+```sh
+# на камері (після root-входу через tools/cam_serial_login.py)
+/bin/busybox telnetd -l /bin/sh -p 2323
+# на ПК
+python tools/cam_net.py put LOCAL REMOTE --mode 755
+```
+
+`tools/cam_net.py` пише base64-рядками по 512 символів, після кожного рядка
+чекає вторинний запрошувач `> ` і перевіряє MD5. Швидкість ~1 КБ/с, зате
+без втрат. `telnetd` не прописаний в автозапуск (відкривається вручну на
+LAN за потреби). Після перенесення тестовий `telnetd` (PID 731) зупинено,
+порт 2323 закрито, тимчасові файли з `/tmp` прибрано; `onvifd`+`rtsp`
+працюють із SD.
+
+## Відкат
+
+- Повернути RTSP без MD: `cp /mnt/sdcard/Factory/custom/rtsp.orig_bundle
+  /mnt/sdcard/Factory/custom/rtsp` (або завантажити
+  `prep/backup_20261224/rtsp.stock_bundle`), прибрати
+  `/mnt/sdcard/Factory/custom/onvifd` і `custom/lib/libmpi_md.so`.
+- Повернути попередній автозапуск: `cp /mnt/sdcard/Factory/S99cam.sta_v1.bak
+  /etc/init.d/S99cam` (MD5 `db2b862ae9bc003e57f20f0ac1ee3b5e`); повний
+  відкат `/etc` — у `notes/RECOVERY_20261223.md` (`.stock`).

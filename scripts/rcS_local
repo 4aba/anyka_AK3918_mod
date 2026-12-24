@@ -1,0 +1,69 @@
+#!/bin/sh
+# Local rcS for Anyka/SC1346 camera (JFFS2 /etc).
+# Based on stock /etc/init.d/rcS; loads stock modules/drivers manually and
+# starts local S99cam (AP + RTSP) instead of stock Wi-Fi scripts and ArcSoft/Closeli.
+
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin:/system/bin:/etc/ap:$PATH
+export LD_LIBRARY_PATH=/lib:/usr/lib:/system/lib:/opt/lecam
+
+SYSTEM_DIR=/system
+if [ -d /etc/system ]; then
+    SYSTEM_DIR=/etc/system
+fi
+
+if [ -e ${SYSTEM_DIR}/system.env ]; then
+    set -o allexport
+    . ${SYSTEM_DIR}/system.env
+    set +o allexport
+fi
+
+DRV_PATH=/lib/modules
+
+echo 1 > /proc/sys/net/ipv4/tcp_mtu_probing
+
+# Cache configuration (stock)
+echo 0 > /proc/sys/vm/dirty_background_bytes
+echo 5 > /proc/sys/vm/dirty_background_ratio
+echo 0 > /proc/sys/vm/dirty_bytes
+echo 600 > /proc/sys/vm/dirty_expire_centisecs
+echo 10 > /proc/sys/vm/dirty_ratio
+echo 100 > /proc/sys/vm/dirty_writeback_centisecs
+
+sh ${SYSTEM_DIR}/load.sh
+
+if [ -e ${DRV_PATH}/sensor/load.sh ]; then
+    sh ${DRV_PATH}/sensor/load.sh
+fi
+
+# Load Wi-Fi driver directly: stock wireless/load.sh also rewrites the
+# /etc/ap/hostapd symlink on every boot (already present in JFFS2).
+if [ -e ${DRV_PATH}/wireless/atbm6031x.ko ]; then
+    insmod ${DRV_PATH}/wireless/atbm6031x.ko wifi_bt_comb=1 atbm_printk_mask=0
+fi
+
+if [ -e ${DRV_PATH}/motor/load.sh ]; then
+    sh ${DRV_PATH}/motor/load.sh
+fi
+
+if [ -e ${DRV_PATH}/eth/load.sh ]; then
+    sh ${DRV_PATH}/eth/load.sh
+fi
+
+if [ -e ${DRV_PATH}/screen/load.sh ]; then
+    sh ${DRV_PATH}/screen/load.sh
+fi
+
+ifconfig lo up
+
+echo 4 > /proc/sys/kernel/printk
+
+echo 1 > /proc/sys/vm/overcommit_memory
+echo 1 > /proc/sys/vm/panic_on_oom
+echo 3 > /proc/sys/kernel/panic
+
+touch /var/tmp/completion
+
+# Local startup instead of stock /opt/network/wlan_run.sh and /opt/autoboot.sh.
+if [ -x /etc/init.d/S99cam ]; then
+    /etc/init.d/S99cam &
+fi
