@@ -21,7 +21,11 @@
 #include <arpa/inet.h>
 #include <sys/time.h>
 #include <time.h>
+#include <sys/select.h>
+#include <ctype.h>
+#include <strings.h>
 #include "ak_md.h"
+#include "ak_vpss.h"
 
 #define IRCUT_A_FILE_NAME       "/sys/user-gpio/gpio-ircut_a"
 #define IRLED_FILE_NAME		"/sys/user-gpio/IR_LED"
@@ -388,15 +392,197 @@ int ak_misc_start_photosensitive_switch_ex(enum ak_photosensitive_mode ps_mode,
 
 
 
+/* -------------------------------------------------------------------------
+ * Day/night bridge for this AK3918 board.
+ *
+ * Stock photosensitive code expects /sys/user-gpio/gpio-ircut_a, gpio-ircut_b
+ * and IR_LED which do not exist here, so ak_drv_ir_get_input_level() always
+ * returns "not inited".  onvifd owns the real GPIOs (IR-cut GPIO10/11 pulse,
+ * IR LED GPIO58, white LED GPIO51), configuration and the web UI.  This
+ * thread only:
+ *   - listens on 127.0.0.1:8556 for "MODE 1" (day) / "MODE 0" (night) and
+ *     calls ak_vi_switch_mode() on the VI handle;
+ *   - polls the ISP AE run info once per second and reports it over loopback
+ *     UDP to onvifd as "LUMI <avg> <comp> <dark> <exp> <ag> <dg> <ispdg>"
+ *     (optional luminance-based auto day/night).
+ *
+ * Env: DN_CMD_PORT(8556), DN_UDP_ADDR(127.0.0.1), DN_SEND_PORT(8555).
+ * ------------------------------------------------------------------------- */
+#define DN_CMD_PORT_DEFAULT  8556
+#define DN_SEND_PORT_DEFAULT 8555
+
+static volatile int dn_run = 0;
+static pthread_t dn_tid;
+static int dn_tid_valid = 0;
+
+/* Helpers defined in the motion-detection section below. */
+static int md_env_int(const char *name, int def);
+static unsigned long long md_now_ms(void);
+
+static void *dn_thread_func(void *arg)
+{
+    struct vpss_isp_ae_run_info ae;
+    struct sockaddr_in dest, cmd_addr;
+    int tx_fd = -1, rx_fd = -1;
+    const char *host = getenv("DN_UDP_ADDR");
+    int send_port = md_env_int("DN_SEND_PORT", DN_SEND_PORT_DEFAULT);
+    int cmd_port = md_env_int("DN_CMD_PORT", DN_CMD_PORT_DEFAULT);
+    int current_mode = -1;      /* -1 unknown, 1 day, 0 night */
+    int ae_fail_logged = 0;
+    unsigned long long last_ae_log = 0;
+    (void)arg;
+
+    if (!host || !*host) host = "127.0.0.1";
+    memset(&dest, 0, sizeof(dest));
+    dest.sin_family = AF_INET;
+    dest.sin_port = htons((unsigned short)send_port);
+    if (inet_pton(AF_INET, host, &dest.sin_addr) != 1) {
+        fprintf(stderr, "[DN] bad DN_UDP_ADDR '%s'\n", host);
+        fflush(stderr);
+        return NULL;
+    }
+
+    tx_fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (tx_fd >= 0) {
+        int fl = fcntl(tx_fd, F_GETFL, 0);
+        if (fl >= 0) fcntl(tx_fd, F_SETFL, fl | O_NONBLOCK);
+    }
+
+    rx_fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (rx_fd >= 0) {
+        int fl = fcntl(rx_fd, F_GETFL, 0);
+        if (fl >= 0) fcntl(rx_fd, F_SETFL, fl | O_NONBLOCK);
+        memset(&cmd_addr, 0, sizeof(cmd_addr));
+        cmd_addr.sin_family = AF_INET;
+        cmd_addr.sin_port = htons((unsigned short)cmd_port);
+        cmd_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        if (bind(rx_fd, (struct sockaddr *)&cmd_addr, sizeof(cmd_addr)) < 0) {
+            fprintf(stderr, "[DN] bind cmd udp 127.0.0.1:%d failed: %s\n",
+                    cmd_port, strerror(errno));
+            fflush(stderr);
+            close(rx_fd);
+            rx_fd = -1;
+        }
+    }
+
+    fprintf(stderr, "[DN] bridge start: LUMI -> %s:%d, MODE commands on 127.0.0.1:%d\n",
+            host, send_port, cmd_port);
+    fflush(stderr);
+
+    while (dn_run) {
+        fd_set rfds;
+        struct timeval tv;
+        int ret;
+
+        FD_ZERO(&rfds);
+        if (rx_fd >= 0) FD_SET(rx_fd, &rfds);
+        tv.tv_sec = 1;
+        tv.tv_usec = 0;
+        ret = select(rx_fd + 1, &rfds, NULL, NULL, &tv);
+
+        if (ret > 0 && rx_fd >= 0 && FD_ISSET(rx_fd, &rfds)) {
+            /* Drain all queued commands (non-blocking socket). */
+            for (;;) {
+                char cbuf[160];
+                ssize_t n = recvfrom(rx_fd, cbuf, sizeof(cbuf) - 1, 0, NULL, NULL);
+                char *p;
+                if (n <= 0) break;
+                cbuf[n] = 0;
+                p = cbuf;
+                while (*p && isspace((unsigned char)*p)) p++;
+                if (strncmp(p, "MODE", 4) == 0) {
+                    int want = -1;
+                    p += 4;
+                    while (*p && isspace((unsigned char)*p)) p++;
+                    if (*p == '1' || strncasecmp(p, "DAY", 3) == 0) want = 1;
+                    else if (*p == '0' || strncasecmp(p, "NIGHT", 5) == 0) want = 0;
+                    if (want >= 0 && want != current_mode) {
+                        enum video_daynight_mode m = want ? VI_MODE_DAY : VI_MODE_NIGHT;
+                        int mret = ak_vi_switch_mode(vi_handle, m);
+                        fprintf(stderr, "[DN] ISP switch -> %s ret=%d\n",
+                                want ? "DAY" : "NIGHT", mret);
+                        fflush(stderr);
+                        if (mret == 0) current_mode = want;
+                    }
+                }
+            }
+        } else if (ret < 0 && errno != EINTR) {
+            ak_sleep_ms(200);
+        }
+
+        if (tx_fd >= 0) {
+            memset(&ae, 0, sizeof(ae));
+            ret = ak_vpss_isp_get_ae_run_info(vi_handle, &ae);
+            if (ret == 0) {
+                char sbuf[192];
+                int n = snprintf(sbuf, sizeof(sbuf),
+                    "LUMI %u %u %u %ld %ld %ld %ld\n",
+                    (unsigned)ae.current_calc_avg_lumi,
+                    (unsigned)ae.current_calc_avg_compensation_lumi,
+                    (unsigned)ae.current_darked_flag,
+                    (long)ae.current_exp_time,
+                    (long)ae.current_a_gain,
+                    (long)ae.current_d_gain,
+                    (long)ae.current_isp_d_gain);
+                if (n > 0)
+                    (void)sendto(tx_fd, sbuf, (size_t)n, 0,
+                                 (struct sockaddr *)&dest, sizeof(dest));
+                ae_fail_logged = 0;
+                {
+                    unsigned long long now = md_now_ms();
+                    if (now - last_ae_log >= 5000ULL) {
+                        fprintf(stderr, "[AE] avg=%u comp=%u dark=%u exp=%ld "
+                                "again=%ld dgain=%ld ispgain=%ld\n",
+                                (unsigned)ae.current_calc_avg_lumi,
+                                (unsigned)ae.current_calc_avg_compensation_lumi,
+                                (unsigned)ae.current_darked_flag,
+                                (long)ae.current_exp_time,
+                                (long)ae.current_a_gain,
+                                (long)ae.current_d_gain,
+                                (long)ae.current_isp_d_gain);
+                        fflush(stderr);
+                        last_ae_log = now;
+                    }
+                }
+            } else if (!ae_fail_logged) {
+                fprintf(stderr, "[DN] AE info unavailable ret=%d\n", ret);
+                fflush(stderr);
+                ae_fail_logged = 1;
+            }
+        }
+    }
+
+    if (tx_fd >= 0) close(tx_fd);
+    if (rx_fd >= 0) close(rx_fd);
+    return NULL;
+}
+
+static void dn_start(void)
+{
+    dn_run = 1;
+    if (pthread_create(&dn_tid, NULL, dn_thread_func, NULL) == 0)
+        dn_tid_valid = 1;
+    else {
+        dn_run = 0;
+        fprintf(stderr, "[DN] pthread_create failed\n");
+        fflush(stderr);
+    }
+}
+
+static void dn_stop(void)
+{
+    if (dn_tid_valid) {
+        dn_run = 0;
+        pthread_join(dn_tid, NULL);
+        dn_tid_valid = 0;
+    }
+}
+
 static void init_other_platform(void)
 {
-
-	ak_drv_ir_init();
-	/* start photosensitive ircut detect service */
-    ak_misc_start_photosensitive_switch_ex(HARDWARE_PHOTOSENSITIVE,
-										2);
-	
-
+    /* Stock photosensitive thread is disabled: its sysfs paths are absent on
+     * this board.  onvifd drives real GPIOs and sends MODE commands here. */
+    dn_start();
 }
 
 /* -------------------------------------------------------------------------
@@ -751,6 +937,7 @@ int main(int argc, char **argv)
 		ak_sleep_ms(1000);
 	}
 	md_stop();
+	dn_stop();
 	ak_rtsp_stop(VIDEO_CHN_MAIN);
 	ak_rtsp_stop(VIDEO_CHN_SUB);
 

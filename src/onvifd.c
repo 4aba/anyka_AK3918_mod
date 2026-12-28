@@ -28,6 +28,8 @@
 #include <sys/types.h>
 #include <sys/socket.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
+#include <fcntl.h>
 #include <net/if.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
@@ -1243,15 +1245,847 @@ static void http_reply(int fd, int status, const char *ctype,
     if (len) send_all(fd, body, len);
 }
 
+/* --------------------- camera day/night + LEDs + web ---------------- */
+/*
+ * The AK3918 board has:
+ *   GPIO51 - white LED      (1 = on, 0 = off)
+ *   GPIO58 - IR LED         (1 = on, 0 = off)
+ *   GPIO10/11 - IR-cut H-bridge: pulse one high/other low for ~150 ms,
+ *               then both low (never hold the coil energized).
+ * onvifd owns these GPIOs, the settings file and the /cam web UI.
+ * The RTSP process is told the ISP mode over loopback UDP 8556 ("MODE 1"
+ * = day, "MODE 0" = night) and sends back AE luminance ("LUMI ...") on
+ * the same UDP port it already uses for motion (8555).
+ */
+#define CAM_SETTINGS_DEFAULT "/mnt/sdcard/Factory/cam_settings.conf"
+#define CAM_GPIO_WHITE   "/sys/user-gpio/gpio-51"
+#define CAM_GPIO_IR      "/sys/user-gpio/gpio-58"
+#define CAM_GPIO_IRCUT_A "/sys/user-gpio/gpio-10"
+#define CAM_GPIO_IRCUT_B "/sys/user-gpio/gpio-11"
+#define CAM_CMD_PORT     8556
+
+enum cam_mode { CAM_MODE_DAY = 0, CAM_MODE_NIGHT = 1, CAM_MODE_AUTO = 2 };
+enum cam_auto_source { CAM_AUTO_SCHEDULE = 0, CAM_AUTO_LUMI = 1 };
+enum cam_led_policy {
+    CAM_LED_OFF = 0,
+    CAM_LED_ON = 1,
+    CAM_LED_DAY = 2,
+    CAM_LED_NIGHT = 3,
+    CAM_LED_NIGHT_MOTION = 4
+};
+
+struct cam_cfg {
+    int mode;
+    int auto_source;
+    int night_start;       /* minutes since local midnight */
+    int night_end;
+    int lumi_thresh;
+    int lumi_hyst;
+    int ir_led;
+    int white_led;
+    int ircut_swap;
+    int ircut_pulse_ms;
+};
+
+static pthread_mutex_t g_cam_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct cam_cfg g_cfg;
+static char g_cfg_path[256] = CAM_SETTINGS_DEFAULT;
+static volatile int g_cam_run = 0;
+static int g_cam_thread_ok = 0;
+static pthread_t g_cam_tid;
+static int g_cam_cmd_fd = -1;
+static struct sockaddr_in g_cam_cmd_dest;
+
+/* Runtime state, protected by g_cam_lock. */
+static int g_cam_night = 0;            /* effective mode: 0 day, 1 night */
+static int g_cam_applied_night = -1;
+static int g_cam_applied_swap = -1;
+static int g_cam_applied_ir = -1;
+static int g_cam_applied_white = -1;
+static long g_lumi_avg = -1;
+static long g_lumi_comp = -1;
+static long g_lumi_dark = -1;
+static long g_ae_exp = -1, g_ae_again = -1, g_ae_dgain = -1, g_ae_ispdgain = -1;
+static unsigned long long g_lumi_ms = 0;
+static int g_cam_last_mode_sent = -1;
+static unsigned long long g_cam_last_mode_ms = 0;
+static unsigned int g_cam_pulses = 0;
+
+static void cam_cfg_defaults(void)
+{
+    g_cfg.mode = CAM_MODE_AUTO;
+    g_cfg.auto_source = CAM_AUTO_SCHEDULE;
+    g_cfg.night_start = 18 * 60;
+    g_cfg.night_end = 7 * 60;
+    g_cfg.lumi_thresh = 45;
+    g_cfg.lumi_hyst = 10;
+    g_cfg.ir_led = CAM_LED_NIGHT;
+    g_cfg.white_led = CAM_LED_OFF;
+    g_cfg.ircut_swap = 0;
+    g_cfg.ircut_pulse_ms = 150;
+}
+
+static char *cam_trim(char *s)
+{
+    char *e;
+    while (*s && isspace((unsigned char)*s)) s++;
+    e = s + strlen(s);
+    while (e > s && isspace((unsigned char)e[-1])) *--e = 0;
+    return s;
+}
+
+static int cam_parse_hhmm(const char *s, int *out_min)
+{
+    int h = -1, m = -1;
+    char tail = 0;
+    if (!s || !*s) return 0;
+    if (sscanf(s, "%d:%d%c", &h, &m, &tail) < 2 || tail != 0) return 0;
+    if (h == 23 && m == 59) { /* allow 24:00 only as end? keep simple: reject */ }
+    if (h < 0 || h > 23 || m < 0 || m > 59) return 0;
+    *out_min = h * 60 + m;
+    return 1;
+}
+
+static void cam_fmt_hhmm(int min, char *out, size_t outsz)
+{
+    if (min < 0) min = 0;
+    if (min > 23 * 60 + 59) min = 23 * 60 + 59;
+    snprintf(out, outsz, "%02d:%02d", min / 60, min % 60);
+}
+
+static int cam_parse_mode(const char *s, int *out)
+{
+    if (!s) return 0;
+    if (strcasecmp(s, "day") == 0 || strcmp(s, "0") == 0) { *out = CAM_MODE_DAY; return 1; }
+    if (strcasecmp(s, "night") == 0 || strcmp(s, "1") == 0) { *out = CAM_MODE_NIGHT; return 1; }
+    if (strcasecmp(s, "auto") == 0 || strcmp(s, "2") == 0) { *out = CAM_MODE_AUTO; return 1; }
+    return 0;
+}
+
+static int cam_parse_auto_source(const char *s, int *out)
+{
+    if (!s) return 0;
+    if (strcasecmp(s, "schedule") == 0 || strcmp(s, "0") == 0) { *out = CAM_AUTO_SCHEDULE; return 1; }
+    if (strcasecmp(s, "lumi") == 0 || strcmp(s, "1") == 0) { *out = CAM_AUTO_LUMI; return 1; }
+    return 0;
+}
+
+static int cam_parse_led(const char *s, int *out)
+{
+    if (!s) return 0;
+    if (strcasecmp(s, "off") == 0 || strcmp(s, "0") == 0) { *out = CAM_LED_OFF; return 1; }
+    if (strcasecmp(s, "on") == 0 || strcmp(s, "1") == 0) { *out = CAM_LED_ON; return 1; }
+    if (strcasecmp(s, "day") == 0 || strcmp(s, "2") == 0) { *out = CAM_LED_DAY; return 1; }
+    if (strcasecmp(s, "night") == 0 || strcmp(s, "3") == 0) { *out = CAM_LED_NIGHT; return 1; }
+    if (strcasecmp(s, "night_motion") == 0 || strcmp(s, "4") == 0) { *out = CAM_LED_NIGHT_MOTION; return 1; }
+    return 0;
+}
+
+static const char *cam_led_name(int v)
+{
+    switch (v) {
+    case CAM_LED_ON: return "on";
+    case CAM_LED_DAY: return "day";
+    case CAM_LED_NIGHT: return "night";
+    case CAM_LED_NIGHT_MOTION: return "night_motion";
+    default: return "off";
+    }
+}
+
+static const char *cam_mode_name(int v)
+{
+    switch (v) {
+    case CAM_MODE_DAY: return "day";
+    case CAM_MODE_NIGHT: return "night";
+    default: return "auto";
+    }
+}
+
+static const char *cam_auto_name(int v)
+{
+    return (v == CAM_AUTO_LUMI) ? "lumi" : "schedule";
+}
+
+static int cam_clamp_int(int v, int lo, int hi)
+{
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
+}
+
+/* Must be called with g_cam_lock held. */
+static void cam_load_settings_locked(void)
+{
+    FILE *f;
+    char line[256];
+    cam_cfg_defaults();
+    f = fopen(g_cfg_path, "r");
+    if (!f) return;
+    while (fgets(line, sizeof(line), f)) {
+        char *p = cam_trim(line);
+        char *eq, *key, *val;
+        if (*p == '#' || *p == 0) continue;
+        eq = strchr(p, '=');
+        if (!eq) continue;
+        *eq = 0;
+        key = cam_trim(p);
+        val = cam_trim(eq + 1);
+        if (strcmp(key, "mode") == 0) {
+            int v; if (cam_parse_mode(val, &v)) g_cfg.mode = v;
+        } else if (strcmp(key, "auto_source") == 0) {
+            int v; if (cam_parse_auto_source(val, &v)) g_cfg.auto_source = v;
+        } else if (strcmp(key, "night_start") == 0) {
+            int v; if (cam_parse_hhmm(val, &v)) g_cfg.night_start = v;
+        } else if (strcmp(key, "night_end") == 0) {
+            int v; if (cam_parse_hhmm(val, &v)) g_cfg.night_end = v;
+        } else if (strcmp(key, "lumi_thresh") == 0) {
+            g_cfg.lumi_thresh = cam_clamp_int(atoi(val), 0, 255);
+        } else if (strcmp(key, "lumi_hyst") == 0) {
+            g_cfg.lumi_hyst = cam_clamp_int(atoi(val), 0, 128);
+        } else if (strcmp(key, "ir_led") == 0) {
+            int v; if (cam_parse_led(val, &v)) g_cfg.ir_led = v;
+        } else if (strcmp(key, "white_led") == 0) {
+            int v; if (cam_parse_led(val, &v)) g_cfg.white_led = v;
+        } else if (strcmp(key, "ircut_swap") == 0) {
+            g_cfg.ircut_swap = atoi(val) ? 1 : 0;
+        } else if (strcmp(key, "ircut_pulse_ms") == 0) {
+            g_cfg.ircut_pulse_ms = cam_clamp_int(atoi(val), 50, 1000);
+        }
+    }
+    fclose(f);
+}
+
+/* Must be called with g_cam_lock held. */
+static void cam_save_settings_locked(void)
+{
+    char tmp[300];
+    char t1[8], t2[8];
+    FILE *f;
+    int ok;
+    snprintf(tmp, sizeof(tmp), "%s.tmp", g_cfg_path);
+    f = fopen(tmp, "w");
+    if (!f) {
+        log_msg("cam: cannot write %s: %s", tmp, strerror(errno));
+        return;
+    }
+    cam_fmt_hhmm(g_cfg.night_start, t1, sizeof(t1));
+    cam_fmt_hhmm(g_cfg.night_end, t2, sizeof(t2));
+    fprintf(f, "# Anyka AK3918 local camera day/night settings\n");
+    fprintf(f, "mode=%s\n", cam_mode_name(g_cfg.mode));
+    fprintf(f, "auto_source=%s\n", cam_auto_name(g_cfg.auto_source));
+    fprintf(f, "night_start=%s\n", t1);
+    fprintf(f, "night_end=%s\n", t2);
+    fprintf(f, "lumi_thresh=%d\n", g_cfg.lumi_thresh);
+    fprintf(f, "lumi_hyst=%d\n", g_cfg.lumi_hyst);
+    fprintf(f, "ir_led=%s\n", cam_led_name(g_cfg.ir_led));
+    fprintf(f, "white_led=%s\n", cam_led_name(g_cfg.white_led));
+    fprintf(f, "ircut_swap=%d\n", g_cfg.ircut_swap);
+    fprintf(f, "ircut_pulse_ms=%d\n", g_cfg.ircut_pulse_ms);
+    ok = (fclose(f) == 0);
+    if (ok) {
+        if (rename(tmp, g_cfg_path) != 0) {
+            remove(g_cfg_path);
+            if (rename(tmp, g_cfg_path) != 0) {
+                log_msg("cam: rename %s -> %s failed: %s", tmp, g_cfg_path, strerror(errno));
+                remove(tmp);
+                return;
+            }
+        }
+        log_msg("cam: settings saved to %s", g_cfg_path);
+    } else {
+        log_msg("cam: write/close %s failed: %s", tmp, strerror(errno));
+        remove(tmp);
+    }
+}
+
+static int cam_hex(int c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static void cam_urldecode(const char *src, size_t len, char *dst, size_t dstsz)
+{
+    size_t i, j = 0;
+    if (!dstsz) return;
+    for (i = 0; i < len && j + 1 < dstsz; i++) {
+        unsigned char c = (unsigned char)src[i];
+        if (c == '+') {
+            dst[j++] = ' ';
+        } else if (c == '%' && i + 2 < len) {
+            int h = cam_hex((unsigned char)src[i + 1]);
+            int l = cam_hex((unsigned char)src[i + 2]);
+            if (h >= 0 && l >= 0) {
+                dst[j++] = (char)((h << 4) | l);
+                i += 2;
+            } else {
+                dst[j++] = (char)c;
+            }
+        } else {
+            dst[j++] = (char)c;
+        }
+    }
+    dst[j] = 0;
+}
+
+static int cam_form_get(const char *body, const char *key, char *out, size_t outsz)
+{
+    const char *p;
+    size_t klen = strlen(key);
+    if (!outsz) return 0;
+    out[0] = 0;
+    if (!body) return 0;
+    p = body;
+    while (*p) {
+        const char *amp = strchr(p, '&');
+        size_t plen = amp ? (size_t)(amp - p) : strlen(p);
+        const char *eq = (const char *)memchr(p, '=', plen);
+        const char *v = p;
+        size_t vlen = 0;
+        char kbuf[64];
+        if (eq) {
+            v = eq + 1;
+            vlen = plen - (size_t)(eq - p) - 1;
+        }
+        if (eq) cam_urldecode(p, (size_t)(eq - p), kbuf, sizeof(kbuf));
+        else cam_urldecode(p, plen, kbuf, sizeof(kbuf));
+        if (strlen(kbuf) == klen && strcmp(kbuf, key) == 0) {
+            cam_urldecode(v, vlen, out, outsz);
+            return 1;
+        }
+        if (!amp) break;
+        p = amp + 1;
+    }
+    return 0;
+}
+
+static int cam_rule_on(int policy, int night, int motion)
+{
+    switch (policy) {
+    case CAM_LED_ON: return 1;
+    case CAM_LED_DAY: return night ? 0 : 1;
+    case CAM_LED_NIGHT: return night ? 1 : 0;
+    case CAM_LED_NIGHT_MOTION: return (night && motion) ? 1 : 0;
+    default: return 0;
+    }
+}
+
+static void cam_gpio_write(const char *path, int val)
+{
+    FILE *f = fopen(path, "w");
+    if (!f) {
+        log_msg("cam: open %s for write failed: %s", path, strerror(errno));
+        return;
+    }
+    fputs(val ? "1" : "0", f);
+    if (fclose(f) != 0)
+        log_msg("cam: write %s=%d failed: %s", path, val, strerror(errno));
+}
+
+/* Directional H-bridge pulse: drive one side high, the other low for
+ * pulse_ms, then release both.  Normal polarity: day -> 10=1,11=0;
+ * night -> 10=0,11=1.  swap=1 inverts the direction. */
+static void cam_ircut_pulse(int night, int swap, int pulse_ms)
+{
+    int a_high;
+    if (pulse_ms < 50) pulse_ms = 50;
+    if (pulse_ms > 1000) pulse_ms = 1000;
+    if (swap) {
+        a_high = night ? 1 : 0;
+    } else {
+        a_high = night ? 0 : 1;
+    }
+    cam_gpio_write(CAM_GPIO_IRCUT_A, a_high ? 1 : 0);
+    cam_gpio_write(CAM_GPIO_IRCUT_B, a_high ? 0 : 1);
+    usleep((useconds_t)pulse_ms * 1000);
+    cam_gpio_write(CAM_GPIO_IRCUT_A, 0);
+    cam_gpio_write(CAM_GPIO_IRCUT_B, 0);
+}
+
+static void cam_lumi_update(const char *buf)
+{
+    long a, c, d, exp, ag, dg, ig;
+    if (sscanf(buf, "LUMI %ld %ld %ld %ld %ld %ld %ld",
+               &a, &c, &d, &exp, &ag, &dg, &ig) == 7) {
+        pthread_mutex_lock(&g_cam_lock);
+        g_lumi_avg = a;
+        g_lumi_comp = c;
+        g_lumi_dark = d;
+        g_ae_exp = exp;
+        g_ae_again = ag;
+        g_ae_dgain = dg;
+        g_ae_ispdgain = ig;
+        g_lumi_ms = (unsigned long long)time(NULL) * 1000ULL;
+        pthread_mutex_unlock(&g_cam_lock);
+    }
+}
+
+static void *cam_thread_func(void *arg)
+{
+    (void)arg;
+    while (!g_stop && g_cam_run) {
+        struct cam_cfg cfg;
+        struct tm tm;
+        time_t now;
+        int have_time, motion, night, ir_on, white_on;
+        long lumi;
+        unsigned long long lumi_ms;
+        int need_pulse, need_ir, need_white;
+
+        pthread_mutex_lock(&g_lock);
+        motion = g_last_state ? 1 : 0;
+        pthread_mutex_unlock(&g_lock);
+
+        now = time(NULL);
+        localtime_r(&now, &tm);
+        have_time = (tm.tm_year + 1900 >= 2024) ? 1 : 0;
+
+        pthread_mutex_lock(&g_cam_lock);
+        cfg = g_cfg;
+        lumi = g_lumi_avg;
+        lumi_ms = g_lumi_ms;
+        night = g_cam_night;
+
+        if (cfg.mode == CAM_MODE_DAY) {
+            night = 0;
+        } else if (cfg.mode == CAM_MODE_NIGHT) {
+            night = 1;
+        } else if (cfg.auto_source == CAM_AUTO_LUMI) {
+            unsigned long long now_ms = (unsigned long long)now * 1000ULL;
+            if (lumi >= 0 && lumi_ms > 0 && now_ms >= lumi_ms &&
+                (now_ms - lumi_ms) <= 15000ULL) {
+                if (lumi <= cfg.lumi_thresh)
+                    night = 1;
+                else if (lumi >= cfg.lumi_thresh + cfg.lumi_hyst)
+                    night = 0;
+            }
+        } else { /* schedule */
+            if (have_time) {
+                int m = tm.tm_hour * 60 + tm.tm_min;
+                int s = cfg.night_start, e = cfg.night_end;
+                if (s == e)
+                    night = 0;
+                else if (s < e)
+                    night = (m >= s && m < e) ? 1 : 0;
+                else
+                    night = (m >= s || m < e) ? 1 : 0;
+            }
+        }
+        g_cam_night = night;
+        ir_on = cam_rule_on(cfg.ir_led, night, motion);
+        white_on = cam_rule_on(cfg.white_led, night, motion);
+
+        need_pulse = (g_cam_applied_night != night) ||
+                     (g_cam_applied_swap != cfg.ircut_swap) ||
+                     (g_cam_applied_night < 0);
+        need_ir = (g_cam_applied_ir != ir_on);
+        need_white = (g_cam_applied_white != white_on);
+
+        if (need_ir) {
+            cam_gpio_write(CAM_GPIO_IR, ir_on);
+            g_cam_applied_ir = ir_on;
+        }
+        if (need_white) {
+            cam_gpio_write(CAM_GPIO_WHITE, white_on);
+            g_cam_applied_white = white_on;
+        }
+        if (need_pulse) {
+            cam_ircut_pulse(night, cfg.ircut_swap, cfg.ircut_pulse_ms);
+            g_cam_applied_night = night;
+            g_cam_applied_swap = cfg.ircut_swap;
+            g_cam_pulses++;
+            log_msg("cam: %s (mode=%s auto=%s lumi=%ld thresh=%d) "
+                    "ircut pulse #%u swap=%d pulse=%dms -> ir_led=%d white_led=%d",
+                    night ? "NIGHT" : "DAY", cam_mode_name(cfg.mode),
+                    cam_auto_name(cfg.auto_source), lumi, cfg.lumi_thresh,
+                    g_cam_pulses, cfg.ircut_swap, cfg.ircut_pulse_ms,
+                    ir_on, white_on);
+        } else if (need_ir || need_white) {
+            log_msg("cam: %s motion=%d -> ir_led=%d white_led=%d",
+                    night ? "NIGHT" : "DAY", motion, ir_on, white_on);
+        }
+
+        /* Tell rtsp_md the ISP mode; repeat every 3 s to survive restarts. */
+        {
+            int mode_byte = night ? 0 : 1; /* "MODE 1" day, "MODE 0" night */
+            unsigned long long now_ms = (unsigned long long)now * 1000ULL;
+            int do_send = (g_cam_last_mode_sent != mode_byte) ||
+                          (now_ms >= g_cam_last_mode_ms &&
+                           (now_ms - g_cam_last_mode_ms) >= 3000ULL);
+            if (do_send && g_cam_cmd_fd >= 0) {
+                char mb[32];
+                int mn = snprintf(mb, sizeof(mb), "MODE %d\n", mode_byte);
+                if (mn > 0)
+                    (void)sendto(g_cam_cmd_fd, mb, (size_t)mn, 0,
+                                 (struct sockaddr *)&g_cam_cmd_dest,
+                                 sizeof(g_cam_cmd_dest));
+                g_cam_last_mode_sent = mode_byte;
+                g_cam_last_mode_ms = now_ms;
+            }
+        }
+        pthread_mutex_unlock(&g_cam_lock);
+        usleep(250000);
+    }
+    return NULL;
+}
+
+static void cam_status_line(char *out, size_t outsz)
+{
+    char t1[8], t2[8];
+    pthread_mutex_lock(&g_cam_lock);
+    cam_fmt_hhmm(g_cfg.night_start, t1, sizeof(t1));
+    cam_fmt_hhmm(g_cfg.night_end, t2, sizeof(t2));
+    snprintf(out, outsz,
+             "cam_night=%d cam_mode=%s cam_auto=%s night=%s-%s "
+             "ir_led=%s white_led=%s ir_on=%d white_on=%d "
+             "lumi=%ld ircut_swap=%d pulses=%u\n",
+             g_cam_night, cam_mode_name(g_cfg.mode),
+             cam_auto_name(g_cfg.auto_source), t1, t2,
+             cam_led_name(g_cfg.ir_led), cam_led_name(g_cfg.white_led),
+             g_cam_applied_ir, g_cam_applied_white, g_lumi_avg,
+             g_cfg.ircut_swap, g_cam_pulses);
+    pthread_mutex_unlock(&g_cam_lock);
+}
+
+static const char *cam_sel(int cond)
+{
+    return cond ? " selected" : "";
+}
+
+static void cam_handle_get(int fd, const char *path)
+{
+    struct sbuf sb;
+    char ts[64], lumi_s[64];
+    char t1[8], t2[8];
+    struct cam_cfg cfg;
+    int night, motion, ir_on, white_on, swap;
+    long lumi;
+    time_t now = time(NULL);
+    struct tm tm;
+    int saved = (strstr(path, "saved=1") != NULL);
+
+    localtime_r(&now, &tm);
+    strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", &tm);
+
+    pthread_mutex_lock(&g_lock);
+    motion = g_last_state ? 1 : 0;
+    pthread_mutex_unlock(&g_lock);
+
+    pthread_mutex_lock(&g_cam_lock);
+    cfg = g_cfg;
+    night = g_cam_night;
+    lumi = g_lumi_avg;
+    ir_on = g_cam_applied_ir;
+    white_on = g_cam_applied_white;
+    swap = g_cfg.ircut_swap;
+    cam_fmt_hhmm(cfg.night_start, t1, sizeof(t1));
+    cam_fmt_hhmm(cfg.night_end, t2, sizeof(t2));
+    pthread_mutex_unlock(&g_cam_lock);
+
+    if (lumi >= 0) snprintf(lumi_s, sizeof(lumi_s), "%ld", lumi);
+    else snprintf(lumi_s, sizeof(lumi_s), "немає даних");
+
+    sb_init(&sb);
+    sb_add(&sb,
+        "<!doctype html><html><head><meta charset=\"utf-8\">"
+        "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+        "<title>Камера AK3918 — день/ніч, LED, IR-cut</title>"
+        "<style>"
+        "body{font-family:Arial,Helvetica,sans-serif;max-width:680px;margin:14px auto;padding:0 12px;color:#222}"
+        "fieldset{margin:12px 0;padding:8px 14px;border:1px solid #bbb;border-radius:6px}"
+        "legend{font-weight:bold} label{display:block;margin:8px 0}"
+        "select,input[type=number],input[type=text],input[type=time]{font-size:15px;padding:3px 6px}"
+        ".st{background:#f2f2f2;padding:8px 12px;border-radius:6px;line-height:1.5}"
+        ".ok{color:#060;font-weight:bold} button{font-size:15px;padding:6px 14px;margin:4px 4px 4px 0;cursor:pointer}"
+        "small{color:#555}"
+        "</style></head><body>");
+    sb_add(&sb, "<h2>Камера AK3918 — день/ніч, LED, IR-cut</h2>");
+    if (saved) sb_add(&sb, "<p class=\"ok\">Налаштування збережено.</p>");
+    sb_add(&sb,
+        "<div class=\"st\">Стан: <b>%s</b> &nbsp; Час камери: %s<br>"
+        "IR-cut: %s &nbsp; IR LED (58): %s &nbsp; Білий LED (51): %s<br>"
+        "Рух: %s &nbsp; Яскравість AE (lumi): %s<br>"
+        "Файл налаштувань: <code>%s</code> &nbsp; <a href=\"/status\">/status</a></div>",
+        night ? "НІЧ" : "ДЕНЬ", ts,
+        night ? "ВИМКНЕНО (ніч)" : "УВІМКНЕНО (день)",
+        ir_on > 0 ? "УВІМКНЕНО" : (ir_on == 0 ? "вимкнено" : "?"),
+        white_on > 0 ? "УВІМКНЕНО" : (white_on == 0 ? "вимкнено" : "?"),
+        motion ? "Є" : "немає", lumi_s, g_cfg_path);
+
+    sb_add(&sb,
+        "<form method=\"post\" action=\"/cam\" style=\"display:inline\">"
+        "<input type=\"hidden\" name=\"quick\" value=\"day\">"
+        "<button type=\"submit\">Швидко: День</button></form>"
+        "<form method=\"post\" action=\"/cam\" style=\"display:inline\">"
+        "<input type=\"hidden\" name=\"quick\" value=\"night\">"
+        "<button type=\"submit\">Швидко: Ніч</button></form>");
+
+    sb_add(&sb, "<form method=\"post\" action=\"/cam\">");
+    sb_add(&sb,
+        "<fieldset><legend>Режим день/ніч</legend>"
+        "<label>Режим: <select name=\"mode\">"
+        "<option value=\"day\"%s>День (вручну)</option>"
+        "<option value=\"night\"%s>Ніч (вручну)</option>"
+        "<option value=\"auto\"%s>Авто</option></select></label>",
+        cam_sel(cfg.mode == CAM_MODE_DAY),
+        cam_sel(cfg.mode == CAM_MODE_NIGHT),
+        cam_sel(cfg.mode == CAM_MODE_AUTO));
+    sb_add(&sb,
+        "<label>Авто-режим визначати: <select name=\"auto_source\">"
+        "<option value=\"schedule\"%s>За розкладом (час камери)</option>"
+        "<option value=\"lumi\"%s>За яскравістю кадру (AE)</option></select></label>",
+        cam_sel(cfg.auto_source == CAM_AUTO_SCHEDULE),
+        cam_sel(cfg.auto_source == CAM_AUTO_LUMI));
+    sb_add(&sb,
+        "<label>Ніч починається: <input type=\"time\" name=\"night_start\" value=\"%s\"></label>"
+        "<label>Ніч закінчується: <input type=\"time\" name=\"night_end\" value=\"%s\"></label>",
+        t1, t2);
+    sb_add(&sb,
+        "<label>Поріг яскравості ніч (lumi ≤): <input type=\"number\" name=\"lumi_thresh\" min=\"0\" max=\"255\" value=\"%d\"></label>"
+        "<label>Гістерезис (lumi ≥ поріг+): <input type=\"number\" name=\"lumi_hyst\" min=\"0\" max=\"128\" value=\"%d\"></label>"
+        "<small>Працює для режиму Авто + За яскравістю. Якщо яскравість нижче порогу — ніч, вище поріг+гістерезис — день.</small>",
+        cfg.lumi_thresh, cfg.lumi_hyst);
+    sb_add(&sb, "</fieldset>");
+
+    sb_add(&sb,
+        "<fieldset><legend>Коли вмикати діоди</legend>"
+        "<label>IR LED (підсвітка, GPIO58): <select name=\"ir_led\">"
+        "<option value=\"off\"%s>Вимкнено завжди</option>"
+        "<option value=\"on\"%s>Увімкнено завжди</option>"
+        "<option value=\"day\"%s>Увімкнено вдень</option>"
+        "<option value=\"night\"%s>Увімкнено вночі (в нічному режимі)</option>"
+        "<option value=\"night_motion\"%s>Увімкнено вночі при русі</option>"
+        "</select></label>",
+        cam_sel(cfg.ir_led == CAM_LED_OFF),
+        cam_sel(cfg.ir_led == CAM_LED_ON),
+        cam_sel(cfg.ir_led == CAM_LED_DAY),
+        cam_sel(cfg.ir_led == CAM_LED_NIGHT),
+        cam_sel(cfg.ir_led == CAM_LED_NIGHT_MOTION));
+    sb_add(&sb,
+        "<label>Білий LED / прожектор (GPIO51): <select name=\"white_led\">"
+        "<option value=\"off\"%s>Вимкнено завжди</option>"
+        "<option value=\"on\"%s>Увімкнено завжди</option>"
+        "<option value=\"day\"%s>Увімкнено вдень</option>"
+        "<option value=\"night\"%s>Увімкнено вночі</option>"
+        "<option value=\"night_motion\"%s>Увімкнено вночі при русі</option>"
+        "</select></label>",
+        cam_sel(cfg.white_led == CAM_LED_OFF),
+        cam_sel(cfg.white_led == CAM_LED_ON),
+        cam_sel(cfg.white_led == CAM_LED_DAY),
+        cam_sel(cfg.white_led == CAM_LED_NIGHT),
+        cam_sel(cfg.white_led == CAM_LED_NIGHT_MOTION));
+    sb_add(&sb, "</fieldset>");
+
+    sb_add(&sb,
+        "<fieldset><legend>IR-cut (H-міст GPIO10/11)</legend>"
+        "<label>Полярність імпульсу: <select name=\"ircut_swap\">"
+        "<option value=\"0\"%s>Звичайна (день: 10=1,11=0; ніч: 10=0,11=1)</option>"
+        "<option value=\"1\"%s>Інвертована (якщо день і ніч переплутані)</option>"
+        "</select></label>"
+        "<label>Тривалість імпульсу, мс: <input type=\"number\" name=\"ircut_pulse_ms\" min=\"50\" max=\"1000\" value=\"%d\"></label>"
+        "<small>Фільтр керується коротким імпульсом; тримати GPIO постійно увімкненими не можна.</small>",
+        cam_sel(swap == 0), cam_sel(swap == 1), cfg.ircut_pulse_ms);
+    sb_add(&sb, "</fieldset>");
+
+    sb_add(&sb,
+        "<button type=\"submit\">Зберегти налаштування</button>"
+        "</form>"
+        "<p><small>Налаштування зберігаються у файлі на SD-картці та діють після перезавантаження. "
+        "Веб-інтерфейс працює лише в довіреній локальній мережі (без пароля).</small></p>"
+        "</body></html>\n");
+
+    if (sb.err || !sb.p) {
+        sb_free(&sb);
+        http_reply(fd, 500, "text/plain; charset=utf-8", "html error\n", 11);
+        return;
+    }
+    http_reply(fd, 200, "text/html; charset=utf-8", sb.p, sb.len);
+    sb_free(&sb);
+}
+
+static void cam_handle_api(int fd)
+{
+    char body[1024], t1[8], t2[8], ts[64];
+    struct cam_cfg cfg;
+    int night, motion, ir_on, white_on;
+    long lumi;
+    time_t now = time(NULL);
+    struct tm tm;
+
+    localtime_r(&now, &tm);
+    strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", &tm);
+    pthread_mutex_lock(&g_lock);
+    motion = g_last_state ? 1 : 0;
+    pthread_mutex_unlock(&g_lock);
+    pthread_mutex_lock(&g_cam_lock);
+    cfg = g_cfg;
+    night = g_cam_night;
+    lumi = g_lumi_avg;
+    ir_on = g_cam_applied_ir;
+    white_on = g_cam_applied_white;
+    cam_fmt_hhmm(cfg.night_start, t1, sizeof(t1));
+    cam_fmt_hhmm(cfg.night_end, t2, sizeof(t2));
+    pthread_mutex_unlock(&g_cam_lock);
+
+    snprintf(body, sizeof(body),
+        "{\"state\":\"%s\",\"mode\":\"%s\",\"auto_source\":\"%s\","
+        "\"night_start\":\"%s\",\"night_end\":\"%s\","
+        "\"lumi_thresh\":%d,\"lumi_hyst\":%d,\"ir_led\":\"%s\","
+        "\"white_led\":\"%s\",\"ircut_swap\":%d,\"ircut_pulse_ms\":%d,"
+        "\"lumi\":%ld,\"motion\":%d,\"ir_on\":%d,\"white_on\":%d,"
+        "\"pulses\":%u,\"time\":\"%s\",\"settings_file\":\"%s\"}\n",
+        night ? "night" : "day", cam_mode_name(cfg.mode),
+        cam_auto_name(cfg.auto_source), t1, t2,
+        cfg.lumi_thresh, cfg.lumi_hyst, cam_led_name(cfg.ir_led),
+        cam_led_name(cfg.white_led), cfg.ircut_swap, cfg.ircut_pulse_ms,
+        lumi, motion, ir_on, white_on, g_cam_pulses, ts, g_cfg_path);
+    http_reply(fd, 200, "application/json; charset=utf-8", body, strlen(body));
+}
+
+static void cam_http_redirect(int fd, const char *loc)
+{
+    char hdr[256];
+    int n = snprintf(hdr, sizeof(hdr),
+        "HTTP/1.1 303 See Other\r\n"
+        "Location: %s\r\n"
+        "Content-Length: 0\r\n"
+        "Connection: close\r\n"
+        "Cache-Control: no-cache\r\n\r\n", loc);
+    if (n > 0) send_all(fd, hdr, (size_t)n);
+}
+
+static void cam_handle_post(int fd, const char *path, const char *body, size_t len)
+{
+    char val[128];
+    int changed = 0;
+    (void)path;
+    (void)len;
+
+    if (cam_form_get(body, "quick", val, sizeof(val))) {
+        int v;
+        if (cam_parse_mode(val, &v) && v != CAM_MODE_AUTO) {
+            pthread_mutex_lock(&g_cam_lock);
+            g_cfg.mode = v;
+            cam_save_settings_locked();
+            pthread_mutex_unlock(&g_cam_lock);
+            log_msg("cam: quick mode=%s", cam_mode_name(v));
+            cam_http_redirect(fd, "/cam?saved=1");
+            return;
+        }
+    }
+
+    pthread_mutex_lock(&g_cam_lock);
+    if (cam_form_get(body, "mode", val, sizeof(val))) {
+        int v; if (cam_parse_mode(val, &v)) { g_cfg.mode = v; changed = 1; }
+    }
+    if (cam_form_get(body, "auto_source", val, sizeof(val))) {
+        int v; if (cam_parse_auto_source(val, &v)) { g_cfg.auto_source = v; changed = 1; }
+    }
+    if (cam_form_get(body, "night_start", val, sizeof(val))) {
+        int v; if (cam_parse_hhmm(val, &v)) { g_cfg.night_start = v; changed = 1; }
+    }
+    if (cam_form_get(body, "night_end", val, sizeof(val))) {
+        int v; if (cam_parse_hhmm(val, &v)) { g_cfg.night_end = v; changed = 1; }
+    }
+    if (cam_form_get(body, "lumi_thresh", val, sizeof(val))) {
+        g_cfg.lumi_thresh = cam_clamp_int(atoi(val), 0, 255); changed = 1;
+    }
+    if (cam_form_get(body, "lumi_hyst", val, sizeof(val))) {
+        g_cfg.lumi_hyst = cam_clamp_int(atoi(val), 0, 128); changed = 1;
+    }
+    if (cam_form_get(body, "ir_led", val, sizeof(val))) {
+        int v; if (cam_parse_led(val, &v)) { g_cfg.ir_led = v; changed = 1; }
+    }
+    if (cam_form_get(body, "white_led", val, sizeof(val))) {
+        int v; if (cam_parse_led(val, &v)) { g_cfg.white_led = v; changed = 1; }
+    }
+    if (cam_form_get(body, "ircut_swap", val, sizeof(val))) {
+        g_cfg.ircut_swap = atoi(val) ? 1 : 0; changed = 1;
+    }
+    if (cam_form_get(body, "ircut_pulse_ms", val, sizeof(val))) {
+        g_cfg.ircut_pulse_ms = cam_clamp_int(atoi(val), 50, 1000); changed = 1;
+    }
+    if (changed) cam_save_settings_locked();
+    pthread_mutex_unlock(&g_cam_lock);
+
+    if (changed) {
+        log_msg("cam: settings updated state=%s mode=%s auto=%s ir_led=%s white_led=%s swap=%d pulse=%d",
+                g_cam_night ? "NIGHT" : "DAY", cam_mode_name(g_cfg.mode),
+                cam_auto_name(g_cfg.auto_source), cam_led_name(g_cfg.ir_led),
+                cam_led_name(g_cfg.white_led), g_cfg.ircut_swap,
+                g_cfg.ircut_pulse_ms);
+    }
+    cam_http_redirect(fd, changed ? "/cam?saved=1" : "/cam");
+}
+
+static void cam_init(void)
+{
+    const char *v = getenv("CAM_SETTINGS_FILE");
+    if (v && *v) snprintf(g_cfg_path, sizeof(g_cfg_path), "%s", v);
+    pthread_mutex_lock(&g_cam_lock);
+    cam_load_settings_locked();
+    pthread_mutex_unlock(&g_cam_lock);
+
+    g_cam_cmd_fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (g_cam_cmd_fd >= 0) {
+        int fl = fcntl(g_cam_cmd_fd, F_GETFL, 0);
+        if (fl >= 0) fcntl(g_cam_cmd_fd, F_SETFL, fl | O_NONBLOCK);
+        memset(&g_cam_cmd_dest, 0, sizeof(g_cam_cmd_dest));
+        g_cam_cmd_dest.sin_family = AF_INET;
+        g_cam_cmd_dest.sin_port = htons(CAM_CMD_PORT);
+        g_cam_cmd_dest.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    }
+    log_msg("cam: settings=%s mode=%s auto=%s ir_led=%s white_led=%s swap=%d pulse=%dms",
+            g_cfg_path, cam_mode_name(g_cfg.mode), cam_auto_name(g_cfg.auto_source),
+            cam_led_name(g_cfg.ir_led), cam_led_name(g_cfg.white_led),
+            g_cfg.ircut_swap, g_cfg.ircut_pulse_ms);
+}
+
+static void cam_start(void)
+{
+    g_cam_run = 1;
+    if (pthread_create(&g_cam_tid, NULL, cam_thread_func, NULL) == 0) {
+        g_cam_thread_ok = 1;
+    } else {
+        g_cam_run = 0;
+        log_msg("cam: pthread_create failed");
+    }
+}
+
+static void cam_stop(void)
+{
+    if (g_cam_thread_ok) {
+        g_cam_run = 0;
+        pthread_join(g_cam_tid, NULL);
+        g_cam_thread_ok = 0;
+    }
+    if (g_cam_cmd_fd >= 0) {
+        close(g_cam_cmd_fd);
+        g_cam_cmd_fd = -1;
+    }
+}
+
 static void handle_get(int fd, const char *path)
 {
-    char body[512];
+    char body[1024];
     int n;
+    if (strncmp(path, "/cam/api", 8) == 0) {
+        cam_handle_api(fd);
+        return;
+    }
+    if (strncmp(path, "/cam", 4) == 0 &&
+        (path[4] == '\0' || path[4] == '?' || path[4] == '/')) {
+        cam_handle_get(fd, path);
+        return;
+    }
     if (strncmp(path, "/status", 7) == 0) {
         int active, last_state;
         unsigned int last_id, sub_seq;
         unsigned long long head, cursor;
         time_t term;
+        char camline[256];
         pthread_mutex_lock(&g_lock);
         active = g_sub_active;
         last_state = g_last_state;
@@ -1261,14 +2095,16 @@ static void handle_get(int fd, const char *path)
         term = g_sub_term;
         sub_seq = g_sub_seq;
         pthread_mutex_unlock(&g_lock);
+        cam_status_line(camline, sizeof(camline));
         n = snprintf(body, sizeof(body),
             "onvifd ok\n"
             "motion=%d last_event_id=%u have_state=%d ring_head=%llu\n"
             "sub_active=%d sub_seq=%u sub_cursor=%llu sub_term=%ld\n"
-            "event_mode=%d uptime_term=%ld\n",
+            "event_mode=%d uptime_term=%ld\n"
+            "%s",
             last_state, last_id, g_have_state, head,
             active, sub_seq, cursor, (long)term,
-            g_event_mode, (long)term);
+            g_event_mode, (long)term, camline);
     } else if (strncmp(path, "/test/motion", 12) == 0) {
         const char *q = strchr(path, '?');
         int state = 0;
@@ -1279,7 +2115,16 @@ static void handle_get(int fd, const char *path)
         motion_test_set(state);
         n = snprintf(body, sizeof(body), "test motion state=%d\n", state);
     } else if (strcmp(path, "/") == 0) {
-        n = snprintf(body, sizeof(body), "Anyka ONVIF event service\n");
+        static const char page[] =
+            "<!doctype html><html><head><meta charset=\"utf-8\">"
+            "<title>Anyka local camera</title></head><body>"
+            "<h3>Anyka AK3918 local camera</h3><ul>"
+            "<li><a href=\"/cam\">Налаштування камери: день/ніч, LED, IR-cut</a></li>"
+            "<li><a href=\"/status\">Статус (текст)</a></li>"
+            "<li><a href=\"/cam/api\">API налаштувань (JSON)</a></li>"
+            "</ul></body></html>\n";
+        http_reply(fd, 200, "text/html; charset=utf-8", page, strlen(page));
+        return;
     } else {
         http_reply(fd, 404, "text/plain; charset=utf-8", "not found\n", 10);
         return;
@@ -1379,6 +2224,9 @@ static void *conn_thread(void *arg)
         http_reply(fd, 405, "text/plain; charset=utf-8", "method not allowed\n", 19);
         goto done;
     }
+    {
+        int is_cam_post = (strncmp(path, "/cam", 4) == 0 &&
+                           (path[4] == '\0' || path[4] == '?' || path[4] == '/'));
     if (content_length < 0 || content_length > MAX_HTTP_BODY) {
         http_reply(fd, 413, "text/plain; charset=utf-8", "too large\n", 10);
         goto done;
@@ -1410,6 +2258,12 @@ static void *conn_thread(void *arg)
             http_reply(fd, 400, "text/plain; charset=utf-8", "short body\n", 11);
             goto done;
         }
+    }
+
+    if (is_cam_post) {
+        cam_handle_post(fd, path, body, (size_t)content_length);
+        goto done;
+    }
     }
 
     sb_init(&out);
@@ -1449,6 +2303,8 @@ static void *udp_thread(void *arg)
             unsigned int id = 0;
             if (sscanf(buf, "MOTION %d %u", &state, &id) == 2) {
                 motion_process(id, state ? 1 : 0, "rtsp");
+            } else if (strncmp(buf, "LUMI ", 5) == 0) {
+                cam_lumi_update(buf);
             }
         }
     }
@@ -1630,6 +2486,8 @@ int main(int argc, char **argv)
     log_msg("starting: http=:%d udp=127.0.0.1:%d model='%s' serial='%s' event_mode=%d",
             g_http_port, g_udp_port, g_model, g_serial, g_event_mode);
 
+    cam_init();
+
     g_udp_fd = setup_udp();
     if (g_udp_fd >= 0) {
         if (pthread_create(&udp_tid, NULL, udp_thread, NULL) == 0)
@@ -1640,9 +2498,11 @@ int main(int argc, char **argv)
     g_http_fd = setup_http();
     if (g_http_fd < 0) {
         g_stop = 1;
+        cam_stop();
         if (have_udp_thread) pthread_join(udp_tid, NULL);
         return 1;
     }
+    cam_start();
 
     while (!g_stop) {
         int cfd;
@@ -1673,6 +2533,7 @@ int main(int argc, char **argv)
     }
 
     log_msg("stopping");
+    cam_stop();
     if (g_http_fd >= 0) close(g_http_fd);
     if (have_udp_thread) pthread_join(udp_tid, NULL);
     if (g_udp_fd >= 0) close(g_udp_fd);

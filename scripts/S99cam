@@ -5,6 +5,9 @@
 LOG=/tmp/cam_local.log
 exec >$LOG 2>&1
 echo "[*] S99cam start (STA)"
+# Local time zone for logs, ONVIF LocalDateTime and the day/night schedule
+# (Ukraine: EET/EEST with EU DST rules; system clock itself stays UTC via NTP).
+export TZ='EET-2EEST,M3.5.0/3,M10.5.0/4'
 # Keep the UART console usable (suppress stock kernel/sensor/Wi-Fi log spam).
 echo 0 > /proc/sys/kernel/printk 2>/dev/null
 
@@ -80,6 +83,14 @@ fi
 # Full repo library set from SD is shared by rtsp and onvifd.
 export LD_LIBRARY_PATH="$BASE/custom/lib:/lib:/usr/lib"
 
+# SNTP time sync (clock is lost on cold boot until first sync).
+if [ -x "$BASE/custom/sntp" ]; then
+    "$BASE/custom/sntp" > /tmp/sntp.log 2>&1 &
+    echo "[+] sntp started PID=$!"
+else
+    echo "[-] $BASE/custom/sntp missing; clock stays at 1970"
+fi
+
 # Stop stale instances (e.g. manual tests or init restart).
 killall onvifd 2>/dev/null
 killall rtsp 2>/dev/null
@@ -109,4 +120,14 @@ if kill -0 "$PID" 2>/dev/null; then
     echo "[+] rtsp running PID=$PID; STA $IP; rtsp://$IP:554/vs0"
 else
     echo "[-] rtsp exited early; see /tmp/local_rtsp.log"
+fi
+
+# Persistent LAN console (busybox telnetd, root shell, trusted LAN only).
+# Started after network is up so it survives reboots without UART/serial.
+killall telnetd 2>/dev/null
+/bin/busybox telnetd -l /bin/sh -p 2323
+if [ $? -eq 0 ]; then
+    echo "[+] telnetd LAN shell on port 2323"
+else
+    echo "[-] telnetd failed to start"
 fi
